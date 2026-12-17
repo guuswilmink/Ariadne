@@ -9,11 +9,13 @@ Mapping policy:
 Usage:
     python run_device_mapping.py [input_csv] [gold_standard_csv]
 
-The input CSV must have the columns source_code and source_term. The gold standard CSV is optional and should follow
-the format of data/gold_standards/exact_matching_gs.csv, using "exactMatch" or "broadMatch" as predicates.
+The input CSV must have the columns source_code and source_term. The optional gold standard CSV follows
+data/gold_standards/exact_matching_gs.csv, using "exactMatch" or "broadMatch" as predicates. It also accepts
+the legacy source_code column in place of source_concept_code.
 """
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -62,21 +64,15 @@ def _map_with_llm(config: Config, unmatched_terms: pd.DataFrame, results_folder:
         vector_search_results = pd.read_csv(vector_search_results_file, dtype={DEVICE_CODE_COLUMN: str})
         print("Loaded vector search results from file.")
     else:
-        standard_concept_filter = config.verbatim_mapping.standard_concept_filter
-        concept_searcher = HecateConceptSearcher(
-            standard_concept="S",
-            concept_class_ids=standard_concept_filter.concept_class_ids,
-            domain_ids=standard_concept_filter.domain_ids,
+        search_settings = config.hecate_search
+        if search_settings is None:
+            raise ValueError("Device mapping requires hecate_search settings.")
+        all_vocabulary_searcher = HecateConceptSearcher(search_settings)
+        generic_searcher = HecateConceptSearcher(
+            replace(search_settings, filter=replace(search_settings.filter, vocabulary_ids=GENERIC_VOCABULARY_IDS))
         )
-        all_vocabulary_results = concept_searcher.search_terms(
-            unmatched_terms, term_column="cleaned_term", limit=config.vector_search.max_candidates
-        )
-        generic_results = concept_searcher.search_terms(
-            unmatched_terms,
-            term_column="cleaned_term",
-            limit=config.vector_search.max_candidates,
-            vocabulary_ids=GENERIC_VOCABULARY_IDS,
-        )
+        all_vocabulary_results = all_vocabulary_searcher.search_terms(unmatched_terms, term_column="cleaned_term")
+        generic_results = generic_searcher.search_terms(unmatched_terms, term_column="cleaned_term")
         vector_search_results = pd.concat([all_vocabulary_results, generic_results], ignore_index=True)
         if vector_search_results.empty:
             return pd.DataFrame(columns=LLM_OUTPUT_COLUMNS)
@@ -89,7 +85,7 @@ def _map_with_llm(config: Config, unmatched_terms: pd.DataFrame, results_folder:
             vector_search_results,
             source_id_column=DEVICE_CODE_COLUMN,
             max_rank=PARENT_EXPANSION_MAX_RANK,
-            domain_ids=standard_concept_filter.domain_ids,
+            domain_ids=search_settings.filter.domain_ids,
         )
         vector_search_results = vector_search_results.sort_values(
             by=[DEVICE_CODE_COLUMN, "match_rank"], na_position="last"
@@ -166,7 +162,11 @@ def main() -> None:
         print("Loaded cleaned terms from file.")
     else:
         term_cleaner = TermCleaner(config.term_cleaning)
-        cleaned_terms = term_cleaner.clean_terms(unique_terms, term_column=DEVICE_TERM_COLUMN)
+        cleaned_terms = term_cleaner.clean_terms(
+            unique_terms.assign(source_vocabulary_id=""),
+            term_column=DEVICE_TERM_COLUMN,
+            code_column=DEVICE_CODE_COLUMN,
+        ).drop(columns="source_vocabulary_id")
         print(f"Total LLM cost: ${term_cleaner.get_total_cost():.6f}")
         cleaned_terms.to_csv(cleaned_terms_file, index=False)
 
@@ -226,6 +226,7 @@ def main() -> None:
         final_evaluation_results = evaluate(
             final_mapped_terms,
             gold_standard_file=gold_standard_path,
+            source_id_column=DEVICE_CODE_COLUMN,
             mapped_predicate_column="map_predicate",
             accept_broad_matches=True,
         )

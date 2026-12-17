@@ -1,29 +1,35 @@
 import pandas as pd
+import pytest
 from sqlalchemy import create_engine, text
 
 from ariadne.evaluation.concept_selection_evaluator import evaluate
 from ariadne.llm_mapping.llm_mapper import split_predicate
 from ariadne.utils.config import Config
-from ariadne.utils.settings import StandardConceptFilter, VerbatimMappingSettings
+from ariadne.utils.settings import ConceptFilterSettings, VerbatimMappingSettings
 from ariadne.vector_search.parent_candidate_expander import merge_parent_candidates
 from ariadne.verbatim_mapping.term_downloader import _create_query
+from sandbox import run_device_mapping
 
 
 def test_device_config_restricts_to_standard_device_concepts():
     config = Config("config_device_mapping.yaml")
-    concept_filter = config.verbatim_mapping.standard_concept_filter
+    concept_filter = config.verbatim_mapping.filter
 
     assert concept_filter.domain_ids == ["Device"]
-    assert concept_filter.standard_concept is True
-    assert concept_filter.include_classification_concepts is False
+    assert concept_filter.standard_concept == ["S"]
     assert concept_filter.exclude_synonym_vocabularies == ["HCPCS", "NDC"]
-    assert "NDC" not in concept_filter.vocabularies
+    assert "NDC" not in concept_filter.vocabulary_ids
     assert "Physical Object" in concept_filter.concept_class_ids
     assert config.verbatim_mapping.preferred_vocabulary_ids[0] == "SNOMED"
     assert config.verbatim_mapping.terms_folder.endswith("terms_device")
     assert config.term_cleaning.system_prompt
     assert len(config.llm_mapping.system_prompts) == 1
     assert "broadMatch: " in config.llm_mapping.system_prompts[0]
+    assert config.hecate_search is not None
+    assert config.hecate_search.filter.standard_concept == ["S"]
+    assert config.hecate_search.filter.domain_ids == ["Device"]
+    assert config.hecate_search.filter.concept_class_ids == concept_filter.concept_class_ids
+    assert config.hecate_search.filter.vocabulary_ids is None
 
 
 def test_download_query_skips_synonyms_of_excluded_vocabularies(monkeypatch):
@@ -32,19 +38,19 @@ def test_download_query_skips_synonyms_of_excluded_vocabularies(monkeypatch):
     with engine.begin() as connection:
         connection.execute(text(
             "CREATE TABLE concept (concept_id INTEGER, concept_name TEXT, domain_id TEXT, vocabulary_id TEXT, "
-            "concept_class_id TEXT, standard_concept TEXT)"
+            "concept_class_id TEXT, standard_concept TEXT, invalid_reason TEXT)"
         ))
         connection.execute(text("CREATE TABLE concept_synonym (concept_id INTEGER, concept_synonym_name TEXT)"))
         connection.execute(text(
             "INSERT INTO concept VALUES "
-            "(1, 'Blood glucose testing strips', 'Device', 'SNOMED', 'Physical Object', 'S'), "
-            "(2, 'Blood glucose test strips, for dialysis, per 50', 'Device', 'HCPCS', 'HCPCS', 'S')"
+            "(1, 'Blood glucose testing strips', 'Device', 'SNOMED', 'Physical Object', 'S', NULL), "
+            "(2, 'Blood glucose test strips, for dialysis, per 50', 'Device', 'HCPCS', 'HCPCS', 'S', NULL)"
         ))
         connection.execute(text(
             "INSERT INTO concept_synonym VALUES (1, 'Blood glucose test strip'), (2, 'Blood glucose test strips')"
         ))
     settings = VerbatimMappingSettings(
-        standard_concept_filter=StandardConceptFilter(domain_ids=["Device"], exclude_synonym_vocabularies=["HCPCS"])
+        filter=ConceptFilterSettings(domain_ids=["Device"], exclude_synonym_vocabularies=["HCPCS"])
     )
 
     with engine.connect() as connection:
@@ -54,6 +60,38 @@ def test_download_query_skips_synonyms_of_excluded_vocabularies(monkeypatch):
         (1, "Blood glucose test strip"),
         (1, "Blood glucose testing strips"),
         (2, "Blood glucose test strips, for dialysis, per 50"),
+    ]
+
+
+def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path, monkeypatch):
+    input_path = tmp_path / "devices.csv"
+    input_path.write_text("source_code,source_term\n001,Device and accessories\n")
+    monkeypatch.setattr(run_device_mapping.sys, "argv", ["run_device_mapping.py", str(input_path)])
+    monkeypatch.setattr(run_device_mapping, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(run_device_mapping.TermCleaner, "_clean_terms_batch", lambda self, terms: terms)
+    monkeypatch.setattr(run_device_mapping, "download_terms", lambda settings: None)
+
+    class NoVerbatimMatches:
+        def __init__(self, settings):
+            pass
+
+        def map_terms(self, terms):
+            return terms.assign(mapped_concept_id=-1, mapped_concept_name="")
+
+    monkeypatch.setattr(run_device_mapping, "VocabVerbatimTermMapper", NoVerbatimMatches)
+    searches = []
+
+    def search_term(searcher, term):
+        searches.append((term, searcher.default_params.get("vocabulary_id")))
+        return pd.DataFrame()
+
+    monkeypatch.setattr(run_device_mapping.HecateConceptSearcher, "search_term", search_term)
+    run_device_mapping.main()
+
+    assert searches == [("Device and accessories", None), ("Device and accessories", "SNOMED")]
+    results = pd.read_csv(tmp_path / "sandbox/device_results/final_mapped_terms.csv", dtype={"source_code": str})
+    assert results[["source_code", "mapped_concept_id"]].to_dict("records") == [
+        {"source_code": "001", "mapped_concept_id": -1}
     ]
 
 
@@ -126,11 +164,11 @@ def test_split_predicate():
     assert split_predicate(None) == (None, "")
 
 
-def _write_gold_standard(tmp_path):
+def _write_gold_standard(tmp_path, source_id_column="source_concept_code"):
     gold_standard_file = tmp_path / "gs.csv"
     pd.DataFrame(
         {
-            "source_code": ["A", "B", "C"],
+            source_id_column: ["A", "B", "C"],
             "source_term": ["a", "b", "c"],
             "target_concept_id": [1, 2, 3],
             "target_concept_name": ["one", "two", "three"],
@@ -143,8 +181,9 @@ def _write_gold_standard(tmp_path):
     return gold_standard_file
 
 
-def test_evaluate_accepts_broad_matches_when_enabled(tmp_path):
-    gold_standard_file = _write_gold_standard(tmp_path)
+@pytest.mark.parametrize("gold_source_id_column", ["source_concept_code", "source_code"])
+def test_evaluate_accepts_broad_matches_when_enabled(tmp_path, gold_source_id_column):
+    gold_standard_file = _write_gold_standard(tmp_path, gold_source_id_column)
     results = pd.DataFrame(
         {
             "source_code": ["A", "B", "C"],
@@ -158,6 +197,7 @@ def test_evaluate_accepts_broad_matches_when_enabled(tmp_path):
     evaluation = evaluate(
         results.copy(),
         gold_standard_file=gold_standard_file,
+        source_id_column="source_code",
         mapped_predicate_column="map_predicate",
         accept_broad_matches=True,
     )
@@ -178,6 +218,6 @@ def test_evaluate_default_still_expects_no_match_for_broad_matches(tmp_path):
         }
     )
 
-    evaluation = evaluate(results, gold_standard_file=gold_standard_file)
+    evaluation = evaluate(results, gold_standard_file=gold_standard_file, source_id_column="source_code")
 
     assert evaluation["is_correct"].tolist() == [True, False, True]

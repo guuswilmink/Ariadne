@@ -30,23 +30,6 @@ from typing import Any, Dict, List, Optional, Type, get_type_hints
 from ariadne.utils.utils import resolve_path
 
 
-_DEFAULT_SNOMED_RELATIONSHIPS: list[str] = [
-    "Has asso morph",
-    "Has finding site",
-    "Has causative agent",
-    "Has clinical course",
-    "Has finding context",
-    "Has interpretation",
-    "Has interprets",
-    "Has occurrence",
-    "Has pathology",
-    "Has relat context",
-    "Has severity",
-    "Has temporal context",
-    "Finding asso with",
-]
-
-
 # ── generic helper ────────────────────────────────────────────────────────────
 
 
@@ -102,20 +85,41 @@ def serialize_dataclass(obj: Any) -> Any:
 
 
 @dataclass
-class StandardConceptFilter:
-    """Controls which concepts are included in the verbatim-mapping vocabulary download."""
+class ConceptFilterSettings:
+    """Shared concept filters used by vocabulary download and vector search."""
 
-    vocabularies: Optional[List[str]] = None
+    standard_concept: List[str] = field(default_factory=lambda: ["S"])
     domain_ids: Optional[List[str]] = None
     concept_class_ids: Optional[List[str]] = None
-    include_classification_concepts: bool = False
-    include_synonyms: bool = True
-    # Vocabularies whose synonyms are skipped, e.g. because they are abbreviated descriptors that drop qualifiers
+    vocabulary_ids: Optional[List[str]] = None
+    exclude_concept_class_ids: Optional[List[str]] = None
+    exclude_vocabulary_ids: List[str] = field(default_factory=list)
     exclude_synonym_vocabularies: Optional[List[str]] = None
-    standard_concept: bool = True  # True → restrict to standard_concept = 'S'
+
+    def __post_init__(self) -> None:
+        allowed_values = {"S", "C", "None"}
+        if not self.standard_concept:
+            raise ValueError("filter.standard_concept must contain at least one value.")
+        invalid_values = [value for value in self.standard_concept if value not in allowed_values]
+        if invalid_values:
+            raise ValueError(
+                "Invalid filter.standard_concept values: "
+                f"{invalid_values}. Allowed values are {sorted(allowed_values)}."
+            )
 
 
 # ── per-component settings ────────────────────────────────────────────────────
+
+
+@dataclass
+class AndOrRewriteSettings:
+    """Data driving the ICD 'and' → 'and/or' rewrite (logic lives in TermCleaner)."""
+
+    vocabulary_ids: List[str] = field(default_factory=list)
+    excluded_codes: List[str] = field(default_factory=list)
+    excluded_prefixes: List[str] = field(default_factory=list)
+    excluded_name_patterns: List[str] = field(default_factory=list)
+    both_combined_exception_prefixes: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -123,6 +127,8 @@ class TermCleanerSettings:
     """Everything :class:`TermCleaner` needs."""
 
     system_prompt: str = ""
+    and_or_rewrite: AndOrRewriteSettings = field(default_factory=AndOrRewriteSettings)
+    max_workers: int = 4
 
 
 @dataclass
@@ -135,10 +141,9 @@ class VerbatimMappingSettings:
     download_batch_size: int = 100_000
     log_folder: str = "logs"
     substrings_to_remove: List[str] = field(default_factory=list)
+    include_synonyms: bool = True
     preferred_vocabulary_ids: List[str] = field(default_factory=list)
-    standard_concept_filter: StandardConceptFilter = field(
-        default_factory=StandardConceptFilter
-    )
+    filter: ConceptFilterSettings = field(default_factory=ConceptFilterSettings)
 
     def __post_init__(self) -> None:
         self.terms_folder = resolve_path(self.terms_folder)
@@ -148,9 +153,43 @@ class VerbatimMappingSettings:
 
 @dataclass
 class VectorSearchSettings:
-    """Everything concept searchers read from config."""
+    """Base settings shared by all concept searchers."""
 
     max_candidates: int = 25
+    filter: ConceptFilterSettings = field(default_factory=ConceptFilterSettings)
+
+
+@dataclass
+class HecateSearchSettings(VectorSearchSettings):
+    """Settings used by :class:`HecateConceptSearcher`."""
+
+    substrings_to_remove: List[str] = field(default_factory=list)
+
+
+@dataclass
+class PgvectorSearchSettings(VectorSearchSettings):
+    """Settings used by :class:`PgvectorConceptSearcher`."""
+
+    substrings_to_remove: List[str] = field(default_factory=list)
+    include_synonyms: bool = True
+    include_mapped_terms: bool = True
+
+
+@dataclass
+class TfidfSearchSettings(VectorSearchSettings):
+    """Settings used by :class:`TfidfConceptSearcher`."""
+
+    terms_folder: str = "data/terms_tfidf"
+    tfidf_index_file: str = "data/tfidf_index.pkl"
+    download_batch_size: int = 100_000
+    log_folder: str = "logs"
+    include_synonyms: bool = True
+    substrings_to_remove: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.terms_folder = resolve_path(self.terms_folder)
+        self.tfidf_index_file = resolve_path(self.tfidf_index_file)
+        self.log_folder = resolve_path(self.log_folder)
 
 
 @dataclass
@@ -163,6 +202,7 @@ class ConceptContextSettings:
     include_target_domain: bool = True
     include_target_class: bool = True
     include_target_vocabulary: bool = True
+    include_target_clinical_drug_form_child_count: bool = False
     re_insert_source_target_details: bool = True
 
 
@@ -196,20 +236,28 @@ class DrugStructuringSettings:
 class MappingPerConceptClassSettings:
     """Per-concept-class settings used by the drug-mapping pipeline."""
 
-    verbatim_mapping: VerbatimMappingSettings = field(
-        default_factory=VerbatimMappingSettings
-    )
-    vector_search: VectorSearchSettings = field(default_factory=VectorSearchSettings)
+    verbatim_mapping: VerbatimMappingSettings = field(default_factory=VerbatimMappingSettings)
+    hecate_search: Optional[HecateSearchSettings] = None
+    pgvector_search: Optional[PgvectorSearchSettings] = None
+    tfidf_search: Optional[TfidfSearchSettings] = None
     llm_mapping: LlmMapperSettings = field(default_factory=LlmMapperSettings)
 
-
-@dataclass
-class ModelsConfig:
-    """LLM / embedding model identifiers for hierarchy extraction."""
-
-    embedding: str = "text-embedding-3-large"
-    extraction: str = "o3"
-    selection: str = "o3"
+    def __post_init__(self) -> None:
+        configured_searchers = [
+            name
+            for name, value in (
+                ("hecate_search", self.hecate_search),
+                ("pgvector_search", self.pgvector_search),
+                ("tfidf_search", self.tfidf_search),
+            )
+            if value is not None
+        ]
+        if len(configured_searchers) != 1:
+            raise ValueError(
+                "Exactly one vector search block must be configured per concept class: "
+                "hecate_search, pgvector_search, or tfidf_search. "
+                f"Configured: {configured_searchers or 'none'}."
+            )
 
 
 @dataclass
@@ -222,20 +270,54 @@ class RetrievalConfig:
 
 
 @dataclass
-class ScoringConfig:
-    """Similarity score overrides used by hierarchy ranking."""
+class ParentSelectionConfig:
+    """Stated-parent selection by primitive-ancestor consensus of nearest SNOMED neighbours.
 
-    reference_similarity: float = 0.9
-    hierarchy_similarity: float = 0.85
+    Candidate parents are the primitive descendants of ``root_concept_id``. The root itself is the
+    fallback parent.
+    """
+
+    # Nearest standard SNOMED concepts that vote on the parent.
+    num_neighbours: int = 10
+    # Concepts retrieved per term before exclusions; at least num_neighbours.
+    candidate_pool_size: int = 40
+    min_similarity: float = 0.6
+    # Minimum similarity-weighted share of neighbours that must sit under a candidate parent.
+    min_support: float = 0.5
+    max_parents: int = 2
+    # OMOP concept_id of the root of the allowed parent set (441840 = Clinical finding).
+    root_concept_id: int = 441840
+    # OMOP concept_id of the "Primitive" definition status (900000000000074008).
+    primitive_status_concept_id: int = 40642538
+    # Evaluation guard: drop the source concept and its descendants from neighbours and parents.
+    exclude_source_descendants: bool = True
+    # Concurrent neighbour searches (one database connection each).
+    max_workers: int = 4
+    neighbour_cache_file: str = "data/notebook_results/hierarchy_parent_selection_neighbours.json"
+
+    def __post_init__(self) -> None:
+        if self.num_neighbours < 1:
+            raise ValueError("parent_selection.num_neighbours must be >= 1.")
+        if self.candidate_pool_size < self.num_neighbours:
+            raise ValueError("parent_selection.candidate_pool_size must be >= num_neighbours.")
+        if not 0.0 < self.min_support <= 1.0:
+            raise ValueError("parent_selection.min_support must be in (0, 1].")
+        if self.max_parents < 1:
+            raise ValueError("parent_selection.max_parents must be >= 1.")
+        if self.neighbour_cache_file:
+            self.neighbour_cache_file = resolve_path(self.neighbour_cache_file)
 
 
 @dataclass
 class EvaluationConfig:
-    """Output and gold-standard paths for hierarchy evaluation."""
+    """Output  for hierarchy evaluation."""
 
-    attribute_gold_standard_path: str = "./data/gold_standards/hierarchy_attributes_snomed_gs.csv"
-    parent_gold_standard_path: str = "./data/gold_standards/hierarchy_snomed_gs.csv"
-    output_dir: str = "./data/notebook_results"
+    output_dir: str = "data/notebook_results"
+    llm_response_folder: str = "data/hierarchy_attribute_responses"
+    max_workers: int = 4
+
+    def __post_init__(self) -> None:
+        self.llm_response_folder = resolve_path(self.llm_response_folder)
 
 
 @dataclass
@@ -247,16 +329,115 @@ class PromptsConfig:
 
 
 @dataclass
+class IndexBuildConfig:
+    """Batch/index build settings used by the hierarchy pgvector builder."""
+
+    embedding_batch_size: int = 500
+    embedding_cache_folder: str = "data/hierarchy_embedding_cache"
+
+    def __post_init__(self) -> None:
+        self.embedding_cache_folder = resolve_path(self.embedding_cache_folder)
+
+
+@dataclass
+class AttributeConfig:
+    """Link between a pipeline attribute key and its SNOMED CT attribute concept."""
+
+    attribute_id: int = 0
+    ohdsi_relationship: str = ""
+
+
+@dataclass
+class RoleGroupingConfig:
+    """Role-group composition rules (SNOMED CT Editorial Guide; not encoded in the MRCM refsets).
+
+    Attributes:
+        self_grouped: Attribute keys that must be alone in their role group.
+        clusters: Named sets of attribute keys that may share a role group.
+            Attributes from different clusters never share a group.
+        llm_grouped_clusters: Clusters whose role groups the LLM proposes
+            explicitly (``role_groups`` in the extraction/selection output).
+        requires: ``{attribute: partner}`` — an attribute that is only valid
+            in a group that also contains *partner*.
+    """
+
+    self_grouped: List[str] = field(default_factory=list)
+    clusters: Dict[str, List[str]] = field(default_factory=dict)
+    llm_grouped_clusters: List[str] = field(default_factory=list)
+    requires: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.self_grouped or self.clusters)
+
+    def cluster_of(self, attribute_key: str) -> str | None:
+        for name, members in self.clusters.items():
+            if attribute_key in members:
+                return name
+        return None
+
+    def llm_grouped_keys(self) -> list[str]:
+        return [k for name in self.llm_grouped_clusters for k in self.clusters.get(name, [])]
+
+
+@dataclass
+class MrcmSettings:
+    """SNOMED CT MRCM rules used for role grouping and validation.
+
+    Rules are read from the RF2 MRCM refset snapshot files in ``folder``, limited
+    to the configured ``domains`` (and the sub-domains listed there) and
+    ``content_types`` (pre-coordinated only by default).
+    """
+
+    folder: str = "data/mrcm"
+    content_types: List[int] = field(default_factory=lambda: [723596005, 723594008])
+    domains: Dict[str, int] = field(default_factory=dict)
+    default_domain: str = ""
+    grouping: RoleGroupingConfig = field(default_factory=RoleGroupingConfig)
+
+    def __post_init__(self) -> None:
+        self.folder = resolve_path(self.folder)
+
+
+@dataclass
 class HierarchySettings:
     """Settings block loaded from the optional top-level ``hierarchy`` config key."""
 
-    models: ModelsConfig = field(default_factory=ModelsConfig)
+    index_build: IndexBuildConfig = field(default_factory=IndexBuildConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
-    scoring: ScoringConfig = field(default_factory=ScoringConfig)
+    parent_selection: ParentSelectionConfig = field(default_factory=ParentSelectionConfig)
     evaluation: EvaluationConfig = field(default_factory=EvaluationConfig)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
-    snomed_relationships: List[str] = field(default_factory=lambda: list(_DEFAULT_SNOMED_RELATIONSHIPS))
+    # The SNOMED attributes of the pipeline, keyed by pipeline attribute key (``hierarchy.attributes``).
+    attributes: Dict[str, AttributeConfig] = field(default_factory=dict)
+    mrcm: MrcmSettings = field(default_factory=MrcmSettings)
 
+    def __post_init__(self) -> None:
+        self.attributes = {
+            key: value if isinstance(value, AttributeConfig) else AttributeConfig(**(value or {}))
+            for key, value in (self.attributes or {}).items()
+        }
 
+    @property
+    def snomed_relationships(self) -> List[str]:
+        """OHDSI ``relationship_id`` of every configured attribute.
 
+        Used to fetch reference-example attributes and to build the ``snomed_attribute`` table.
+        """
+        return list(self.relationship_by_attribute().values())
 
+    def relationship_type_ids(self) -> Dict[str, int]:
+        """OHDSI ``relationship_id`` (e.g. ``"Has finding site"``) → SNOMED attribute concept ID (RF2 ``typeId``)."""
+        return {
+            attribute.ohdsi_relationship: attribute.attribute_id
+            for attribute in self.attributes.values()
+            if attribute.ohdsi_relationship and attribute.attribute_id
+        }
+
+    def relationship_by_attribute(self) -> Dict[str, str]:
+        """Pipeline attribute key (e.g. ``"finding_site"``) → OHDSI ``relationship_id``."""
+        return {key: attribute.ohdsi_relationship for key, attribute in self.attributes.items() if attribute.ohdsi_relationship}
+
+    def attribute_by_relationship(self) -> Dict[str, str]:
+        """OHDSI ``relationship_id`` → pipeline attribute key."""
+        return {relationship: key for key, relationship in self.relationship_by_attribute().items()}

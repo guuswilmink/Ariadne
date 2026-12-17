@@ -10,11 +10,12 @@ verbatim_mapping:
     - "(machine translation)"
     - "unspecified"
     - "not otherwise specified"
-  standard_concept_filter:
+  include_synonyms: true
+  filter:
     # NDC is left out of verbatim matching (it is still searched by the concept searcher): NDC concepts are individual
     # manufacturer products, often sharing a generic name (e.g. "BLOOD GLUCOSE TEST STRIPS"), so a name match would pick
     # an arbitrary product that is more specific than the source term.
-    vocabularies:
+    vocabulary_ids:
       - SNOMED
       - dm+d
       - HCPCS
@@ -23,7 +24,7 @@ verbatim_mapping:
       - Device
     # Pack-level dm+d classes (AMPP, VMPP) are left out: pack size is not a device attribute and these classes
     # would otherwise flood the candidate lists with near-duplicates of the AMP / VMP concepts.
-    concept_class_ids:
+    concept_class_ids: &device_concept_classes
       - Physical Object
       - Device
       - VMP
@@ -31,9 +32,7 @@ verbatim_mapping:
       - HCPCS
       - Substance
       - Pharma/Biol Product
-    standard_concept: true
-    include_classification_concepts: false
-    include_synonyms: true
+    standard_concept: ["S"]
     # HCPCS and NDC synonyms are abbreviated descriptors that drop qualifiers (e.g. "Blood glucose test strips" for
     # "Blood glucose test strips, for dialysis, per 50"), which would produce over-specific verbatim matches.
     exclude_synonym_vocabularies:
@@ -111,8 +110,12 @@ term_cleaning:
       ]
     }
 
-vector_search:
+hecate_search:
   max_candidates: 25
+  filter:
+    standard_concept: ["S"]
+    domain_ids: [Device]
+    concept_class_ids: *device_concept_classes
 
 llm_mapping:
   llm_mapper_responses_folder: data/llm_device_mapper_responses

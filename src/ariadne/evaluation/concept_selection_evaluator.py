@@ -3,10 +3,9 @@ from typing import Optional, List
 
 import pandas as pd
 
-from ariadne.evaluation.concept_search_evaluator import _load_gold_standard
 from ariadne.utils.utils import resolve_path
 
-SOURCE_ID = "source_code"
+SOURCE_ID = "source_concept_code"
 SOURCE_TERM = "source_term"
 TARGET_CONCEPT_ID = "target_concept_id"
 TARGET_CONCEPT_NAME = "target_concept_name"
@@ -21,7 +20,7 @@ BROAD_MATCH = "broadMatch"
 def evaluate(
     selection_results: pd.DataFrame,
     gold_standard_file: [str|Path] = "data/gold_standards/exact_matching_gs.csv",
-    source_id_column: str = "source_code",
+    source_id_column: str = "source_concept_code",
     term_column: str = "cleaned_term",
     mapped_concept_id_column: str = "mapped_concept_id",
     mapped_concept_name_column: str = "mapped_concept_name",
@@ -37,7 +36,8 @@ def evaluate(
     Args:
         selection_results: Pandas DataFrame containing the results of selection results.
         gold_standard_file: Path to the CSV file containing the gold standard mappings.
-        source_id_column: Name of the column with source concept IDs.
+        source_id_column: Name of the column with source concept IDs in the results and fallback column
+            name in the gold standard when ``source_concept_code`` is absent.
         term_column: Name of the column with source terms.
         mapped_concept_id_column: Name of the column with mapped concept IDs.
         mapped_concept_name_column: Name of the column with mapped concept names.
@@ -54,8 +54,10 @@ def evaluate(
     Returns:
         A Pandas DataFrame with the evaluation results.
     """
-    gold_standard = pd.read_csv(resolve_path(gold_standard_file),
-                                dtype={SOURCE_ID: str})
+    gold_standard = pd.read_csv(
+        resolve_path(gold_standard_file), dtype={SOURCE_ID: str, source_id_column: str}
+    )
+    gold_source_id_column = SOURCE_ID if SOURCE_ID in gold_standard.columns else source_id_column
 
     if mapped_method_column:
         output_mapped_method_column = mapped_method_column
@@ -69,7 +71,7 @@ def evaluate(
         if source_ids is not None and source_id not in source_ids:
             continue
 
-        gold_entry = gold_standard[gold_standard[SOURCE_ID] == source_id]
+        gold_entry = gold_standard[gold_standard[gold_source_id_column] == source_id]
         if gold_entry.empty:
             continue
         gold_entry = gold_entry.iloc[0]
