@@ -56,13 +56,14 @@ GENERIC_VOCABULARY_IDS = ["SNOMED"]
 
 # Only the direct parents of candidates up to this rank are added as extra (higher-level) candidates.
 PARENT_EXPANSION_MAX_RANK = 10
+DEVICE_NORMALIZATION_VERSION = "signed-numbers-v2"
 
 
 class DeviceTermNormalizer(TermNormalizer):
     @staticmethod
     def _encode_numbers(term: str) -> str:
         return re.sub(
-            r"\d+(?:[.,/]\d+)*",
+            r"[+\-−]?\d+(?:[.,/]\d+)*",
             lambda match: "ariadnenumber" + match.group().encode("utf-8").hex() + "end",
             term,
         )
@@ -204,6 +205,7 @@ def main() -> None:
     gold_standard_path = Path(sys.argv[2]) if len(sys.argv) > 2 else None
     fingerprint = hashlib.sha256(input_path.read_bytes())
     fingerprint.update(json.dumps(config.to_dict(), sort_keys=True, default=str).encode("utf-8"))
+    fingerprint.update(DEVICE_NORMALIZATION_VERSION.encode("utf-8"))
     input_fingerprint = fingerprint.hexdigest()[:12]
     results_folder = project_root / "sandbox" / "device_results" / f"{input_path.stem}-{input_fingerprint}"
     results_folder.mkdir(parents=True, exist_ok=True)
@@ -245,7 +247,10 @@ def main() -> None:
             verbatim_matches = cleaned_terms.assign(mapped_concept_id=pd.Series(dtype=int), mapped_concept_name="")
         else:
             verbatim_fingerprint = hashlib.sha256(
-                json.dumps(config.to_dict()["verbatim_mapping"], sort_keys=True, default=str).encode("utf-8")
+                (
+                    json.dumps(config.to_dict()["verbatim_mapping"], sort_keys=True, default=str)
+                    + DEVICE_NORMALIZATION_VERSION
+                ).encode("utf-8")
             ).hexdigest()[:12]
             terms_path = Path(config.verbatim_mapping.terms_folder)
             index_path = Path(config.verbatim_mapping.verbatim_mapping_index_file)

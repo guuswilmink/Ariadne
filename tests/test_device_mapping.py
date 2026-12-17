@@ -1,5 +1,6 @@
 import importlib.util
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -76,10 +77,22 @@ def test_download_query_skips_synonyms_of_excluded_vocabularies(monkeypatch):
 def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path, monkeypatch):
     input_path = tmp_path / "devices.csv"
     input_path.write_text("source_code,source_term\n001,Device and accessories\n")
+    config = Config("config_device_mapping.yaml")
+    old_fingerprint = hashlib.sha256(input_path.read_bytes())
+    old_fingerprint.update(json.dumps(config.to_dict(), sort_keys=True, default=str).encode("utf-8"))
+    old_results = tmp_path / "sandbox/device_results" / f"devices-{old_fingerprint.hexdigest()[:12]}"
+    old_results.mkdir(parents=True)
+    (old_results / "verbatim_maps.csv").write_text("stale cache\n")
+    old_index_fingerprint = hashlib.sha256(
+        json.dumps(config.to_dict()["verbatim_mapping"], sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:12]
     monkeypatch.setattr(run_device_mapping.sys, "argv", ["run_device_mapping.py", str(input_path)])
     monkeypatch.setattr(run_device_mapping, "get_project_root", lambda: tmp_path)
     monkeypatch.setattr(run_device_mapping.TermCleaner, "_clean_terms_batch", lambda self, terms: terms)
-    monkeypatch.setattr(run_device_mapping, "download_terms", lambda settings: None)
+    index_paths = []
+    monkeypatch.setattr(
+        run_device_mapping, "download_terms", lambda settings: index_paths.append(settings.verbatim_mapping_index_file)
+    )
 
     class NoVerbatimMatches:
         def __init__(self, settings, term_normalizer):
@@ -100,6 +113,7 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
     run_device_mapping.main()
 
     assert searches == [("Device and accessories", None), ("Device and accessories", "SNOMED")]
+    assert old_index_fingerprint not in index_paths[0]
     result_files = list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))
     assert len(result_files) == 1
     first_result_file = result_files[0]
@@ -108,12 +122,17 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
         {"source_code": "001", "mapped_concept_id": -1}
     ]
 
+    monkeypatch.setattr(run_device_mapping, "DEVICE_NORMALIZATION_VERSION", "next-version")
+    run_device_mapping.main()
+    assert len(list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))) == 2
+    assert index_paths[0] != index_paths[1]
+
     input_path.write_text("source_code,source_term\n002,Other device\n")
     run_device_mapping.main()
 
     result_files = list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))
-    assert len(result_files) == 2
-    second_result_file = next(path for path in result_files if path != first_result_file)
+    assert len(result_files) == 3
+    second_result_file = next(path for path in result_files if "002" in path.read_text())
     results = pd.read_csv(second_result_file, dtype={"source_code": str})
     assert results[["source_code", "source_term", "mapped_concept_id"]].to_dict("records") == [
         {"source_code": "002", "source_term": "Other device", "mapped_concept_id": -1}
@@ -126,7 +145,7 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
 
     monkeypatch.setattr(run_device_mapping, "Config", changed_config)
     run_device_mapping.main()
-    assert len(list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))) == 3
+    assert len(list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))) == 4
 
 
 def _candidates():
@@ -287,6 +306,27 @@ def test_device_number_encoding_preserves_decimal_and_fraction():
     terms = ["Syringe 1/2 mL", "Syringe 1.2 mL", "Syringe 1 2 mL"]
     individual = [normalizer.normalize_term(term) for term in terms]
     assert len(set(individual)) == 3
+    assert normalizer.normalize_terms(terms) == individual
+
+
+def test_device_number_encoding_preserves_lens_power_signs():
+    class Token:
+        def __init__(self, value):
+            self.lemma_ = value
+
+    class FakeNlp:
+        def __call__(self, value):
+            return [Token(word) for word in value.split()]
+
+        def pipe(self, values, **kwargs):
+            return [self(value) for value in values]
+
+    normalizer = run_device_mapping.DeviceTermNormalizer.__new__(run_device_mapping.DeviceTermNormalizer)
+    normalizer.substrings_to_remove = []
+    normalizer.nlp = FakeNlp()
+    terms = ["Spectacle lens -2.0 D", "Spectacle lens +2.0 D", "Spectacle lens 2.0 D", "Spectacle lens −2.0 D"]
+    individual = [normalizer.normalize_term(term) for term in terms]
+    assert len(set(individual)) == len(terms)
     assert normalizer.normalize_terms(terms) == individual
 
 
