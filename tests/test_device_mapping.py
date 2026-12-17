@@ -1,3 +1,8 @@
+import importlib.util
+import hashlib
+from dataclasses import replace
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from sqlalchemy import create_engine, text
@@ -8,7 +13,11 @@ from ariadne.utils.config import Config
 from ariadne.utils.settings import ConceptFilterSettings, VerbatimMappingSettings
 from ariadne.vector_search.parent_candidate_expander import merge_parent_candidates
 from ariadne.verbatim_mapping.term_downloader import _create_query
-from sandbox import run_device_mapping
+
+_runner_path = Path(__file__).resolve().parents[1] / "sandbox" / "run_device_mapping.py"
+_runner_spec = importlib.util.spec_from_file_location("run_device_mapping", _runner_path)
+run_device_mapping = importlib.util.module_from_spec(_runner_spec)
+_runner_spec.loader.exec_module(run_device_mapping)
 
 
 def test_device_config_restricts_to_standard_device_concepts():
@@ -21,14 +30,15 @@ def test_device_config_restricts_to_standard_device_concepts():
     assert "NDC" not in concept_filter.vocabulary_ids
     assert "Physical Object" in concept_filter.concept_class_ids
     assert config.verbatim_mapping.preferred_vocabulary_ids[0] == "SNOMED"
-    assert config.verbatim_mapping.terms_folder.endswith("terms_device")
+    assert config.verbatim_mapping.terms_folder.endswith("terms_device_generic")
     assert config.term_cleaning.system_prompt
     assert len(config.llm_mapping.system_prompts) == 1
     assert "broadMatch: " in config.llm_mapping.system_prompts[0]
     assert config.hecate_search is not None
     assert config.hecate_search.filter.standard_concept == ["S"]
     assert config.hecate_search.filter.domain_ids == ["Device"]
-    assert config.hecate_search.filter.concept_class_ids == concept_filter.concept_class_ids
+    assert "AMP" not in concept_filter.concept_class_ids
+    assert "AMP" in config.hecate_search.filter.concept_class_ids
     assert config.hecate_search.filter.vocabulary_ids is None
 
 
@@ -72,13 +82,14 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
     monkeypatch.setattr(run_device_mapping, "download_terms", lambda settings: None)
 
     class NoVerbatimMatches:
-        def __init__(self, settings):
+        def __init__(self, settings, term_normalizer):
             pass
 
         def map_terms(self, terms):
             return terms.assign(mapped_concept_id=-1, mapped_concept_name="")
 
     monkeypatch.setattr(run_device_mapping, "VocabVerbatimTermMapper", NoVerbatimMatches)
+    monkeypatch.setattr(run_device_mapping, "DeviceTermNormalizer", lambda substrings: None)
     searches = []
 
     def search_term(searcher, term):
@@ -107,6 +118,15 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
     assert results[["source_code", "source_term", "mapped_concept_id"]].to_dict("records") == [
         {"source_code": "002", "source_term": "Other device", "mapped_concept_id": -1}
     ]
+
+    def changed_config(filename):
+        config = Config(filename)
+        config.term_cleaning = replace(config.term_cleaning, system_prompt="Changed prompt")
+        return config
+
+    monkeypatch.setattr(run_device_mapping, "Config", changed_config)
+    run_device_mapping.main()
+    assert len(list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))) == 3
 
 
 def _candidates():
@@ -235,3 +255,173 @@ def test_evaluate_default_still_expects_no_match_for_broad_matches(tmp_path):
     evaluation = evaluate(results, gold_standard_file=gold_standard_file, source_id_column="source_code")
 
     assert evaluation["is_correct"].tolist() == [True, False, True]
+
+
+def test_evaluate_requires_requested_predicate(tmp_path):
+    results = pd.DataFrame({
+        "source_code": ["A"], "cleaned_term": ["a"], "mapped_concept_id": [1],
+        "mapped_concept_name": ["one"], "map_predicate": [None],
+    })
+    evaluation = evaluate(
+        results, gold_standard_file=_write_gold_standard(tmp_path), source_id_column="source_code",
+        mapped_predicate_column="map_predicate", accept_broad_matches=True,
+    )
+    assert not evaluation.iloc[0]["is_correct"]
+
+
+def test_device_number_encoding_preserves_decimal_and_fraction():
+    class Token:
+        def __init__(self, value):
+            self.lemma_ = value
+
+    class FakeNlp:
+        def __call__(self, value):
+            return [Token(word) for word in value.split()]
+
+        def pipe(self, values, **kwargs):
+            return [self(value) for value in values]
+
+    normalizer = run_device_mapping.DeviceTermNormalizer.__new__(run_device_mapping.DeviceTermNormalizer)
+    normalizer.substrings_to_remove = []
+    normalizer.nlp = FakeNlp()
+    terms = ["Syringe 1/2 mL", "Syringe 1.2 mL", "Syringe 1 2 mL"]
+    individual = [normalizer.normalize_term(term) for term in terms]
+    assert len(set(individual)) == 3
+    assert normalizer.normalize_terms(terms) == individual
+
+
+def test_hecate_failure_stops_device_search(tmp_path, monkeypatch):
+    config = Config("config_device_mapping.yaml")
+    monkeypatch.setattr(run_device_mapping.HecateConceptSearcher, "search_term", lambda self, term: None)
+    with pytest.raises(RuntimeError, match="Hecate search failed"):
+        run_device_mapping._map_with_llm(config, _candidates().iloc[:1], tmp_path)
+    assert not (tmp_path / "vector_search_results_combined.csv").exists()
+
+
+@pytest.mark.parametrize("rationale,concept_id", [
+    ("missing prefix", 11), ("noMatch: wrong", 11), ("exactMatch: wrong", -1),
+])
+def test_device_llm_rejects_invalid_predicates(tmp_path, monkeypatch, rationale, concept_id):
+    config = Config("config_device_mapping.yaml")
+    candidates = _candidates().iloc[:1].copy()
+    candidates["matched_standard_concept"] = "S"
+    candidates["matched_domain_id"] = "Device"
+    candidates.to_csv(tmp_path / "vector_search_context.csv", index=False)
+    candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
+
+    class FakeMapper:
+        def __init__(self, settings):
+            assert settings.llm_mapper_responses_folder == str(tmp_path / "llm_responses")
+
+        def get_total_cost(self):
+            return 0
+
+        def map_terms(self, rows, **kwargs):
+            assert rows.iloc[0]["source_code"] == hashlib.sha256(b"A").hexdigest()
+            return rows.assign(mapped_concept_id=concept_id, mapped_concept_name="name", mapped_rationale=rationale)
+
+    monkeypatch.setattr(run_device_mapping, "LlmMapper", FakeMapper)
+    with pytest.raises(ValueError, match="invalid predicate"):
+        run_device_mapping._map_with_llm(config, candidates, tmp_path)
+
+
+def test_device_llm_missing_result_is_failure(tmp_path, monkeypatch):
+    config = Config("config_device_mapping.yaml")
+    candidates = _candidates().iloc[:1].copy()
+    candidates["matched_standard_concept"] = "S"
+    candidates["matched_domain_id"] = "Device"
+    candidates.to_csv(tmp_path / "vector_search_context.csv", index=False)
+    candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
+
+    class FakeMapper:
+        def __init__(self, settings):
+            pass
+
+        def get_total_cost(self):
+            return 0
+
+        def map_terms(self, rows, **kwargs):
+            return pd.DataFrame()
+
+    monkeypatch.setattr(run_device_mapping, "LlmMapper", FakeMapper)
+    with pytest.raises(RuntimeError, match="did not return a result"):
+        run_device_mapping._map_with_llm(config, candidates, tmp_path)
+
+
+def test_device_search_keeps_best_rank_and_local_device_domain(tmp_path, monkeypatch):
+    config = Config("config_device_mapping.yaml")
+    inputs = pd.DataFrame({"source_code": ["12/34"], "source_term": ["syringe"], "cleaned_term": ["syringe"]})
+    candidates = inputs.assign(matched_concept_id=11, matched_concept_name="syringe", match_score=1, match_rank=15)
+    generic = candidates.assign(match_rank=1)
+    calls = iter([candidates, generic])
+    monkeypatch.setattr(run_device_mapping.HecateConceptSearcher, "search_terms", lambda *args, **kwargs: next(calls))
+
+    def expand(rows, **kwargs):
+        assert rows["match_rank"].tolist() == [1]
+        return rows
+
+    monkeypatch.setattr(run_device_mapping, "add_parent_candidates", expand)
+    monkeypatch.setattr(
+        run_device_mapping, "add_concept_context",
+        lambda rows, **kwargs: rows.assign(matched_standard_concept="S", matched_domain_id="Drug"),
+    )
+    assert run_device_mapping._map_with_llm(config, inputs, tmp_path).empty
+
+
+def test_device_llm_preserves_unsafe_source_code(tmp_path, monkeypatch):
+    config = Config("config_device_mapping.yaml")
+    candidates = _candidates().iloc[:1].copy()
+    candidates["source_code"] = "12/34"
+    candidates["matched_standard_concept"] = "S"
+    candidates["matched_domain_id"] = "Device"
+    candidates.to_csv(tmp_path / "vector_search_context.csv", index=False)
+    candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
+
+    class FakeMapper:
+        def __init__(self, settings):
+            pass
+
+        def get_total_cost(self):
+            return 0
+
+        def map_terms(self, rows, **kwargs):
+            assert rows.iloc[0]["source_code"] == hashlib.sha256(b"12/34").hexdigest()
+            return rows.assign(mapped_concept_id=11, mapped_concept_name="name", mapped_rationale="exactMatch: same")
+
+    monkeypatch.setattr(run_device_mapping, "LlmMapper", FakeMapper)
+    result = run_device_mapping._map_with_llm(config, candidates, tmp_path)
+    assert result.iloc[0]["source_code"] == "12/34"
+
+
+def test_runner_keeps_rows_with_empty_cleaned_terms(tmp_path, monkeypatch):
+    input_path = tmp_path / "devices.csv"
+    input_path.write_text("source_code,source_term\n1,Device\n2,Empty\n")
+    monkeypatch.setattr(run_device_mapping.sys, "argv", ["run_device_mapping.py", str(input_path)])
+    monkeypatch.setattr(run_device_mapping, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(run_device_mapping.TermCleaner, "_clean_terms_batch", lambda self, terms: ["Device", ""])
+    monkeypatch.setattr(run_device_mapping, "download_terms", lambda settings: None)
+    monkeypatch.setattr(run_device_mapping, "DeviceTermNormalizer", lambda substrings: None)
+
+    class NoVerbatimMatches:
+        def __init__(self, **kwargs):
+            pass
+
+        def map_terms(self, terms):
+            return terms.assign(mapped_concept_id=-1, mapped_concept_name="")
+
+    monkeypatch.setattr(run_device_mapping, "VocabVerbatimTermMapper", NoVerbatimMatches)
+    monkeypatch.setattr(run_device_mapping.HecateConceptSearcher, "search_term", lambda self, term: pd.DataFrame())
+    run_device_mapping.main()
+    result_file = next((tmp_path / "sandbox/device_results").glob("*/final_mapped_terms.csv"))
+    result = pd.read_csv(result_file, dtype={"source_code": str})
+    assert set(result["source_code"]) == {"1", "2"}
+    assert result.loc[result["source_code"] == "2", "mapped_concept_id"].iloc[0] == -1
+
+
+def test_runner_rejects_conflicting_source_codes(tmp_path, monkeypatch):
+    input_path = tmp_path / "devices.csv"
+    input_path.write_text("source_code,source_term\n1,Device\n1,Other\n")
+    monkeypatch.setattr(run_device_mapping.sys, "argv", ["run_device_mapping.py", str(input_path)])
+    monkeypatch.setattr(run_device_mapping, "get_project_root", lambda: tmp_path)
+    with pytest.raises(ValueError, match="only one source term"):
+        run_device_mapping.main()

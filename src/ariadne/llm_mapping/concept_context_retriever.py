@@ -3,7 +3,7 @@ from typing import List
 import pandas as pd
 from ariadne.utils.utils import get_environment_variable, get_vocab_connection_string
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, MetaData, Table, select, func, cast, literal, Text, and_, literal_column
+from sqlalchemy import create_engine, MetaData, Table, select, func, cast, literal, Text, and_
 from sqlalchemy.engine import Engine
 
 load_dotenv()
@@ -120,11 +120,11 @@ def _create_query(
     if add_standard_concept:
         select_columns.append(concept.c.standard_concept.label(standard_concept_column))
     if add_parents:
-        select_columns.append(func.coalesce(parent_names.parent_names, literal_column("")).label(parents_column))
+        select_columns.append(func.coalesce(parent_names.parent_names, literal("")).label(parents_column))
     if add_children:
-        select_columns.append(func.coalesce(child_names.child_names, literal_column("")).label(children_column))
+        select_columns.append(func.coalesce(child_names.child_names, literal("")).label(children_column))
     if add_synonyms:
-        select_columns.append(func.coalesce(synonym_names.synonym_names, literal_column("")).label(synonyms_column))
+        select_columns.append(func.coalesce(synonym_names.synonym_names, literal("")).label(synonyms_column))
     if add_clinical_drug_form_child_count:
         select_columns.append(
             func.coalesce(clinical_drug_form_child_counts.clinical_drug_form_child_count, literal(0)).label(

@@ -27,8 +27,8 @@ _MAX_INSERT_ATTEMPTS = 3
 
 def _pg_connect() -> psycopg.Connection:
     """Return a psycopg connection with pgvector adapters registered."""
-    conn_str = get_environment_variable("VOCAB_CONNECTION_STRING")
-    conn_str = conn_str.replace("+psycopg", "").replace("+psycopg2", "")
+    conn_str = get_vocab_connection_string()
+    conn_str = conn_str.replace("+psycopg2", "").replace("+psycopg", "")
     conn = psycopg.connect(conn_str)
     register_vector(conn)
     return conn

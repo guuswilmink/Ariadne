@@ -92,7 +92,7 @@ def evaluate(
             is_correct = any(
                 mapped_concept_id == target_concept_id
                 and predicate in (EXACT_MATCH, BROAD_MATCH)
-                and (mapped_predicate is None or mapped_predicate == predicate)
+                and (mapped_predicate_column is None or mapped_predicate == predicate)
                 for target_concept_id, predicate in [
                     (gold_target_concept_id, gold_predicate),
                     (gold_target_concept_id_b, gold_predicate_b),

@@ -1,6 +1,6 @@
 verbatim_mapping:
-  terms_folder: data/terms_device
-  verbatim_mapping_index_file: data/verbatim_device_mapping_index.pkl
+  terms_folder: data/terms_device_generic
+  verbatim_mapping_index_file: data/verbatim_device_generic_index.pkl
   download_batch_size: 100000
   log_folder: logs
   substrings_to_remove:
@@ -24,11 +24,10 @@ verbatim_mapping:
       - Device
     # Pack-level dm+d classes (AMPP, VMPP) are left out: pack size is not a device attribute and these classes
     # would otherwise flood the candidate lists with near-duplicates of the AMP / VMP concepts.
-    concept_class_ids: &device_concept_classes
+    concept_class_ids:
       - Physical Object
       - Device
       - VMP
-      - AMP
       - HCPCS
       - Substance
       - Pharma/Biol Product
@@ -115,7 +114,14 @@ hecate_search:
   filter:
     standard_concept: ["S"]
     domain_ids: [Device]
-    concept_class_ids: *device_concept_classes
+    concept_class_ids:
+      - Physical Object
+      - Device
+      - VMP
+      - AMP
+      - HCPCS
+      - Substance
+      - Pharma/Biol Product
 
 llm_mapping:
   llm_mapper_responses_folder: data/llm_device_mapper_responses
