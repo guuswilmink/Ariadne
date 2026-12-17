@@ -60,14 +60,12 @@ def test_add_concept_context_adds_clinical_drug_form_child_count(tmp_path, monke
             """
         )
 
-    def fake_get_environment_variable(name):
-        if name == "VOCAB_CONNECTION_STRING":
-            return f"sqlite:///{db_path}"
-        if name == "VOCAB_SCHEMA":
-            return None
-        raise KeyError(name)
-
-    monkeypatch.setattr(concept_context_retriever, "get_environment_variable", fake_get_environment_variable)
+    monkeypatch.setattr(
+        concept_context_retriever,
+        "get_vocab_connection_string",
+        lambda: f"sqlite:///{db_path}",
+    )
+    monkeypatch.setattr(concept_context_retriever, "get_environment_variable", lambda name: None)
 
     concept_table = pd.DataFrame({"matched_concept_id": [1]})
     enriched = concept_context_retriever.add_concept_context(
