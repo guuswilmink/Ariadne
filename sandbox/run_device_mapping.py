@@ -56,14 +56,14 @@ GENERIC_VOCABULARY_IDS = ["SNOMED"]
 
 # Only the direct parents of candidates up to this rank are added as extra (higher-level) candidates.
 PARENT_EXPANSION_MAX_RANK = 10
-DEVICE_NORMALIZATION_VERSION = "signed-numbers-v2"
+DEVICE_NORMALIZATION_VERSION = "signed-numbers-v3"
 
 
 class DeviceTermNormalizer(TermNormalizer):
     @staticmethod
     def _encode_numbers(term: str) -> str:
         return re.sub(
-            r"[+\-−]?\d+(?:[.,/]\d+)*",
+            r"[+\-−]?(?:\d+(?:[.,/]\d+)*|[.,]\d+)",
             lambda match: "ariadnenumber" + match.group().encode("utf-8").hex() + "end",
             term,
         )
