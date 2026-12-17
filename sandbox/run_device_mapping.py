@@ -74,6 +74,20 @@ class DeviceTermNormalizer(TermNormalizer):
         return super().normalize_terms([self._encode_numbers(term) for term in terms], batch_size, n_process)
 
 
+def _validate_device_response(response: dict) -> None:
+    predicate, _ = split_predicate(response.get("justification"))
+    concept_id = response.get("concept_id")
+    match_found = response.get("match_found")
+    if not (
+        (match_found is False and concept_id == -1 and predicate == "noMatch")
+        or (
+            match_found is True and isinstance(concept_id, int) and not isinstance(concept_id, bool)
+            and concept_id > 0 and predicate in ("exactMatch", "broadMatch")
+        )
+    ):
+        raise ValueError("LLM returned an invalid predicate or concept ID.")
+
+
 def _map_with_llm(config: Config, unmatched_terms: pd.DataFrame, results_folder: Path) -> pd.DataFrame:
     if unmatched_terms.empty:
         return pd.DataFrame(columns=LLM_OUTPUT_COLUMNS)
@@ -146,9 +160,10 @@ def _map_with_llm(config: Config, unmatched_terms: pd.DataFrame, results_folder:
     # LLM selection: exact match, otherwise closest higher-level concept
     if vector_search_results_context.empty:
         return pd.DataFrame(columns=LLM_OUTPUT_COLUMNS)
-    llm_mapper = LlmMapper(settings=replace(
-        config.llm_mapping, llm_mapper_responses_folder=str(results_folder / "llm_responses")
-    ))
+    llm_mapper = LlmMapper(
+        settings=replace(config.llm_mapping, llm_mapper_responses_folder=str(results_folder / "llm_responses")),
+        validate_final_response=_validate_device_response,
+    )
     vector_search_results_context = vector_search_results_context.copy()
     id_lookup = {
         hashlib.sha256(code.encode("utf-8")).hexdigest(): code

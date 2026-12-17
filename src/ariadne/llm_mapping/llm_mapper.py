@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, Callable, List, Mapping, Optional, Tuple
 
 import pandas as pd
 
@@ -60,12 +60,13 @@ def split_predicate(rationale: Optional[str]) -> Tuple[Optional[str], str]:
 
 
 class LlmMapper:
-    def __init__(self, settings: LlmMapperSettings):
+    def __init__(self, settings: LlmMapperSettings, validate_final_response: Optional[Callable[[dict], None]] = None):
         self.system_prompts = settings.system_prompts
         self.context_settings = settings.context
         self.responses_folder = settings.llm_mapper_responses_folder
         os.makedirs(self.responses_folder, exist_ok=True)
         self._cost = 0.0
+        self.validate_final_response = validate_final_response
         """
         Initializes the LlmMapper with configuration settings, specific system prompts, and context settings for 
         LLM-based term mapping. Also sets up a folder to store LLM responses.
@@ -237,6 +238,10 @@ class LlmMapper:
         # Process the final response to extract the match:
         response = response.replace("**", "")
         parsed = self._extract_json_dict(response)
+        if self.validate_final_response:
+            if parsed is None:
+                raise ValueError("Could not parse final LLM response as JSON.")
+            self.validate_final_response(parsed)
         if parsed and "match_found" in parsed and "justification" in parsed:
             justification = str(parsed["justification"])
             if not parsed["match_found"]:

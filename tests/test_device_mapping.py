@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from ariadne.evaluation.concept_selection_evaluator import evaluate
-from ariadne.llm_mapping.llm_mapper import split_predicate
+from ariadne.llm_mapping.llm_mapper import LlmMapper, split_predicate
 from ariadne.utils.config import Config
 from ariadne.utils.settings import ConceptFilterSettings, VerbatimMappingSettings
 from ariadne.vector_search.parent_candidate_expander import merge_parent_candidates
@@ -310,7 +310,7 @@ def test_device_llm_rejects_invalid_predicates(tmp_path, monkeypatch, rationale,
     candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
 
     class FakeMapper:
-        def __init__(self, settings):
+        def __init__(self, settings, validate_final_response):
             assert settings.llm_mapper_responses_folder == str(tmp_path / "llm_responses")
 
         def get_total_cost(self):
@@ -334,7 +334,7 @@ def test_device_llm_missing_result_is_failure(tmp_path, monkeypatch):
     candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
 
     class FakeMapper:
-        def __init__(self, settings):
+        def __init__(self, settings, validate_final_response):
             pass
 
         def get_total_cost(self):
@@ -378,7 +378,7 @@ def test_device_llm_preserves_unsafe_source_code(tmp_path, monkeypatch):
     candidates.to_csv(tmp_path / "vector_search_results_combined.csv", index=False)
 
     class FakeMapper:
-        def __init__(self, settings):
+        def __init__(self, settings, validate_final_response):
             pass
 
         def get_total_cost(self):
@@ -425,3 +425,31 @@ def test_runner_rejects_conflicting_source_codes(tmp_path, monkeypatch):
     monkeypatch.setattr(run_device_mapping, "get_project_root", lambda: tmp_path)
     with pytest.raises(ValueError, match="only one source term"):
         run_device_mapping.main()
+
+
+@pytest.mark.parametrize("response", [
+    {"match_found": False, "concept_id": 11, "justification": "noMatch: none"},
+    {"match_found": True, "concept_id": -1, "justification": "exactMatch: same"},
+    {"match_found": True, "concept_id": 11, "justification": "noMatch: none"},
+])
+def test_device_response_rejects_contradictory_raw_fields(response):
+    with pytest.raises(ValueError, match="invalid predicate"):
+        run_device_mapping._validate_device_response(response)
+
+
+def test_device_llm_validates_cached_raw_response(tmp_path):
+    settings = replace(
+        Config("config_device_mapping.yaml").llm_mapping,
+        llm_mapper_responses_folder=str(tmp_path),
+    )
+    (tmp_path / "response_abc_s1.txt").write_text(
+        '{"source_term":"device","match_found":false,"concept_id":11,"justification":"noMatch: none"}'
+    )
+    mapper = LlmMapper(settings, validate_final_response=run_device_mapping._validate_device_response)
+    with pytest.raises(ValueError, match="invalid predicate"):
+        mapper.map_term("device", source_id="abc", target_concepts=pd.DataFrame({
+            "matched_concept_id": [11], "matched_concept_name": ["device"],
+            "matched_domain_id": ["Device"], "matched_concept_class_id": ["Device"],
+            "matched_vocabulary_id": ["SNOMED"], "matched_parents": [""],
+            "matched_children": [""], "matched_synonyms": [""],
+        }))
