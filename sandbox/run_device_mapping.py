@@ -14,6 +14,7 @@ data/gold_standards/exact_matching_gs.csv, using "exactMatch" or "broadMatch" as
 the legacy source_code column in place of source_concept_code.
 """
 
+import hashlib
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -141,11 +142,11 @@ def _map_with_llm(config: Config, unmatched_terms: pd.DataFrame, results_folder:
 def main() -> None:
     config = Config("config_device_mapping.yaml")
     project_root = get_project_root()
-    results_folder = project_root / "sandbox" / "device_results"
-    results_folder.mkdir(parents=True, exist_ok=True)
-
     input_path = Path(sys.argv[1]) if len(sys.argv) > 1 else project_root / "sandbox" / "device_terms_example.csv"
     gold_standard_path = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    input_fingerprint = hashlib.sha256(input_path.read_bytes()).hexdigest()[:12]
+    results_folder = project_root / "sandbox" / "device_results" / f"{input_path.stem}-{input_fingerprint}"
+    results_folder.mkdir(parents=True, exist_ok=True)
 
     # Load input file and make unique
     source_terms = pd.read_csv(input_path, dtype={DEVICE_CODE_COLUMN: str})

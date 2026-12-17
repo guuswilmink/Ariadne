@@ -89,9 +89,23 @@ def test_device_runner_cleans_and_searches_with_both_vocabulary_scopes(tmp_path,
     run_device_mapping.main()
 
     assert searches == [("Device and accessories", None), ("Device and accessories", "SNOMED")]
-    results = pd.read_csv(tmp_path / "sandbox/device_results/final_mapped_terms.csv", dtype={"source_code": str})
+    result_files = list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))
+    assert len(result_files) == 1
+    first_result_file = result_files[0]
+    results = pd.read_csv(first_result_file, dtype={"source_code": str})
     assert results[["source_code", "mapped_concept_id"]].to_dict("records") == [
         {"source_code": "001", "mapped_concept_id": -1}
+    ]
+
+    input_path.write_text("source_code,source_term\n002,Other device\n")
+    run_device_mapping.main()
+
+    result_files = list((tmp_path / "sandbox/device_results").glob("devices-*/final_mapped_terms.csv"))
+    assert len(result_files) == 2
+    second_result_file = next(path for path in result_files if path != first_result_file)
+    results = pd.read_csv(second_result_file, dtype={"source_code": str})
+    assert results[["source_code", "source_term", "mapped_concept_id"]].to_dict("records") == [
+        {"source_code": "002", "source_term": "Other device", "mapped_concept_id": -1}
     ]
 
 
